@@ -109,6 +109,20 @@ test("flujo: fallo avisa solo al admin tras 3 corridas, recordatorio y recuperac
   globalThis.setTimeout = orig;
 });
 
+test("flujo: cada aviso queda en el historial con el motivo", async () => {
+  const { env, kv } = entorno();
+  const out = [];
+  simular(BASE(SIN), out);
+  await revisar(env, { ahora: 0 });
+  simular(BASE("<p>Elija fecha</p>"), out);
+  await revisar(env, { ahora: MIN });
+  const h = JSON.parse(kv.get("estado")).historial;
+  assert.deepEqual(h.map((x) => x.tipo), ["LATIDO", "CITAS"]);
+  assert.equal(h[1].cartel, false);
+  assert.match(h[1].extracto, /elija fecha/);
+  assert.equal(h[1].t, new Date(MIN).toISOString());
+});
+
 test("flujo: cambio menor avisa una sola vez", async () => {
   const { env } = entorno();
   const out = [];

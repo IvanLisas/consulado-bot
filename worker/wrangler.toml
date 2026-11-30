@@ -4,6 +4,9 @@ compatibility_date = "2026-11-01"
 workers_dev = false          # sin URL pública; solo corre por cron
 preview_urls = false
 
+[observability]
+enabled = true               # guarda los logs (se pueden ver en el panel de Cloudflare)
+
 [triggers]
 crons = ["* * * * *"]        # cada minuto
 

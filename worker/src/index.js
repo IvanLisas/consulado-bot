@@ -112,8 +112,20 @@ export async function analizar(html) {
   const huella = await sha256(
     JSON.stringify([v, o, [...hrefs].sort(), [...srcs].sort(), scripts.map(norm), camposU]),
   );
-  return { marcador: v.includes(MARCADOR) || o.includes(MARCADOR), cartel_visible: v.includes(NO_CITAS), campos: camposU, huella };
+  return {
+    marcador: v.includes(MARCADOR) || o.includes(MARCADOR),
+    cartel_visible: v.includes(NO_CITAS),
+    campos: camposU,
+    huella,
+    extracto: v.slice(0, 400),
+  };
 }
+
+// Deja constancia de cada aviso (últimos 10) para poder revisar después por qué saltó.
+function registrar(estado, ahora, tipo, datos) {
+  estado.historial = [...(estado.historial || []), { t: new Date(ahora).toISOString(), tipo, ...datos }].slice(-10);
+}
+const resumen = (r) => ({ cartel: r.cartel_visible, campos: r.campos, huella: r.huella.slice(0, 12), extracto: r.extracto });
 
 export function clasificar(r, baseline) {
   if (!r.cartel_visible || r.campos.length) return "CITAS";
@@ -191,6 +203,7 @@ export async function revisar(env, { forzar = false, ahora = Date.now() } = {}) 
         if (await enviar(env, `⚠️ El bot no pudo leer la página del consulado: ${e}`, admin)) {
           estado.estado = "fallando";
           estado.aviso_fallo = ahora;
+          registrar(estado, ahora, "FALLO", { error: String(e).slice(0, 200) });
         }
       } else if (ahora - (estado.aviso_fallo || 0) > RECORDATORIO_FALLO_MS) {
         if (await enviar(env, `⚠️ Sigue fallando la lectura de la página del consulado: ${e}`, admin)) estado.aviso_fallo = ahora;
@@ -204,7 +217,10 @@ export async function revisar(env, { forzar = false, ahora = Date.now() } = {}) 
 
   estado.fallos = 0;
   if (estado.estado === "fallando") {
-    if (await enviar(env, "✅ El bot volvió a leer la página del consulado.", admin)) estado.estado = "ok";
+    if (await enviar(env, "✅ El bot volvió a leer la página del consulado.", admin)) {
+      estado.estado = "ok";
+      registrar(estado, ahora, "RECUPERADO", {});
+    }
   }
 
   const veredicto = clasificar(r, estado.baseline);
@@ -212,13 +228,19 @@ export async function revisar(env, { forzar = false, ahora = Date.now() } = {}) 
 
   if (veredicto === "CITAS") {
     if (estado.ultimo_citas == null || ahora - estado.ultimo_citas >= REPETIR_CITAS_MS) {
-      if (await enviar(env, aviso, chats)) estado.ultimo_citas = ahora;
+      if (await enviar(env, aviso, chats)) {
+        estado.ultimo_citas = ahora;
+        registrar(estado, ahora, "CITAS", resumen(r));
+      }
     }
   } else {
     delete estado.ultimo_citas; // si vuelven a abrir, el primer aviso sale al instante
     if (veredicto === "CAMBIO") {
       const msg = "👀 La página de citas del consulado cambió (puede no haber citas). Revisenla: " + URL_CITAS;
-      if (await enviar(env, msg, chats)) estado.baseline = r.huella;
+      if (await enviar(env, msg, chats)) {
+        registrar(estado, ahora, "CAMBIO", { ...resumen(r), huella_anterior: String(estado.baseline).slice(0, 12) });
+        estado.baseline = r.huella;
+      }
     } else if (estado.baseline == null) {
       estado.baseline = r.huella; // primera corrida: queda como referencia
     }
@@ -226,6 +248,7 @@ export async function revisar(env, { forzar = false, ahora = Date.now() } = {}) 
     if (veredicto === "NADA" && estado.latido !== semana) {
       if (await enviar(env, "💚 El bot del consulado sigue funcionando (revisa cada minuto). Todavía no hay citas.", admin)) {
         estado.latido = semana;
+        registrar(estado, ahora, "LATIDO", {});
       }
     }
   }
