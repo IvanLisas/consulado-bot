@@ -1,7 +1,7 @@
 // node --test worker/test
 import test from "node:test";
 import assert from "node:assert/strict";
-import { analizar, clasificar, revisar } from "../src/index.js";
+import { analizar, clasificar, revisar, diferencia } from "../src/index.js";
 
 const BASE = (c) => `<html><head><title>Solicitar cita para alta en matrícula</title>
 <script src="/scripts/jquery.js"></script></head><body><nav><button class="navbar-toggler">menú</button></nav>${c}</body></html>`;
@@ -121,6 +121,30 @@ test("flujo: cada aviso queda en el historial con el motivo", async () => {
   assert.equal(h[1].cartel, false);
   assert.match(h[1].extracto, /elija fecha/);
   assert.equal(h[1].t, new Date(MIN).toISOString());
+});
+
+test("flujo: el aviso de cambio dice qué texto cambió", async () => {
+  const { env, kv } = entorno();
+  const mensajes = [];
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes("telegram")) { mensajes.push(JSON.parse(opts.body).text); return { ok: true, status: 200 }; }
+    return { ok: true, status: 200, url: "https://x/cita-varios.html", text: async () => pagina };
+  };
+  let pagina = BASE(SIN);
+  await revisar(env, { ahora: 0 });
+  pagina = BASE(SIN + "<p>Las citas se habilitan hoy a las 11:00.</p>");
+  mensajes.length = 0;
+  await revisar(env, { ahora: MIN });
+  assert.match(mensajes[0], /Texto nuevo: «las citas se habilitan hoy a las 11:00\.»/);
+  assert.match(mensajes[0], /Antes decía: «\(nada\)»/);
+  const h = JSON.parse(kv.get("estado")).historial.at(-1);
+  assert.equal(h.tipo, "CAMBIO");
+  assert.match(h.despues, /11:00/);
+});
+
+test("diferencia() recorta lo común", () => {
+  assert.deepEqual(diferencia("hola mundo cruel", "hola nuevo mundo cruel"), { antes: "", despues: "nuevo" });
+  assert.deepEqual(diferencia("igual", "igual"), { antes: "", despues: "" });
 });
 
 test("flujo: cambio menor avisa una sola vez", async () => {

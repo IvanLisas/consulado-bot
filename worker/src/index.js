@@ -118,7 +118,17 @@ export async function analizar(html) {
     campos: camposU,
     huella,
     extracto: v.slice(0, 400),
+    texto: v.slice(0, 1500),
   };
+}
+
+// Qué parte del texto visible cambió (quita el comienzo y el final que son iguales).
+export function diferencia(antes, despues) {
+  let i = 0;
+  while (i < antes.length && i < despues.length && antes[i] === despues[i]) i++;
+  let j = 0;
+  while (j < antes.length - i && j < despues.length - i && antes[antes.length - 1 - j] === despues[despues.length - 1 - j]) j++;
+  return { antes: antes.slice(i, antes.length - j).trim(), despues: despues.slice(i, despues.length - j).trim() };
 }
 
 // Deja constancia de cada aviso (últimos 10) para poder revisar después por qué saltó.
@@ -236,13 +246,29 @@ export async function revisar(env, { forzar = false, ahora = Date.now() } = {}) 
   } else {
     delete estado.ultimo_citas; // si vuelven a abrir, el primer aviso sale al instante
     if (veredicto === "CAMBIO") {
-      const msg = "👀 La página de citas del consulado cambió (puede no haber citas). Revisenla: " + URL_CITAS;
+      const d = estado.texto_base != null ? diferencia(estado.texto_base, r.texto) : null;
+      let detalle = "";
+      if (d && (d.antes || d.despues)) {
+        detalle = `\nTexto nuevo: «${d.despues.slice(0, 250) || "(nada)"}»\nAntes decía: «${d.antes.slice(0, 150) || "(nada)"}»`;
+      } else if (d) {
+        detalle = "\nNo cambió el texto visible: cambiaron links, scripts, elementos ocultos o algo más abajo en la página.";
+      }
+      const msg = "👀 La página de citas del consulado cambió (puede no haber citas)." + detalle + "\nRevisenla: " + URL_CITAS;
       if (await enviar(env, msg, chats)) {
-        registrar(estado, ahora, "CAMBIO", { ...resumen(r), huella_anterior: String(estado.baseline).slice(0, 12) });
+        registrar(estado, ahora, "CAMBIO", {
+          ...resumen(r),
+          huella_anterior: String(estado.baseline).slice(0, 12),
+          antes: d?.antes.slice(0, 300),
+          despues: d?.despues.slice(0, 300),
+        });
         estado.baseline = r.huella;
+        estado.texto_base = r.texto;
       }
     } else if (estado.baseline == null) {
       estado.baseline = r.huella; // primera corrida: queda como referencia
+      estado.texto_base = r.texto;
+    } else if (estado.texto_base == null) {
+      estado.texto_base = r.texto; // la página es igual a la referencia: guardamos su texto para poder comparar
     }
     const semana = semanaISO(ahora);
     if (veredicto === "NADA" && estado.latido !== semana) {
