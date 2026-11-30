@@ -67,7 +67,11 @@ function simular(html, enviados, { falla = false } = {}) {
 }
 const MIN = 60_000;
 
-test("flujo: referencia, citas con repetición cada 5 min, vuelta a normal", async () => {
+// Los 30 s entre alertas no deben demorar los tests.
+const setTimeoutReal = globalThis.setTimeout;
+globalThis.setTimeout = (f, _ms, ...a) => setTimeoutReal(f, 0, ...a);
+
+test("flujo: citas abren ventana de 10 alertas (2 por corrida), después repite cada 5 min", async () => {
   const { env } = entorno();
   const out = [];
   simular(BASE(SIN), out);
@@ -77,13 +81,42 @@ test("flujo: referencia, citas con repetición cada 5 min, vuelta a normal", asy
 
   simular(BASE("<p>Elija fecha</p>"), out);
   await revisar(env, { ahora: 1 * MIN });
-  assert.deepEqual(out.map((x) => x[0]), ["111", "222"]); // primer aviso, a los dos
-  out.length = 0;
-  await revisar(env, { ahora: 2 * MIN });
-  await revisar(env, { ahora: 5 * MIN });
-  assert.equal(out.length, 0); // no repite antes de 5 min
+  assert.deepEqual(out.map((x) => x[0]), ["111", "222", "111", "222"]); // alertas 1 y 2, a los dos
+  for (const t of [2, 3, 4, 5]) await revisar(env, { ahora: t * MIN });
+  assert.equal(out.length, 20); // 10 alertas x 2 destinatarios
   await revisar(env, { ahora: 6 * MIN });
-  assert.equal(out.length, 2); // repite a los 5 min
+  assert.equal(out.length, 22); // ventana terminada: vuelve el aviso único cada 5 min
+  await revisar(env, { ahora: 7 * MIN });
+  assert.equal(out.length, 22);
+});
+
+test("flujo: las alertas dicen 'N de 10' en orden", async () => {
+  const { env } = entorno();
+  const textos = [];
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes("telegram")) {
+      const b = JSON.parse(opts.body);
+      if (b.chat_id === "111") textos.push(b.text);
+      return { ok: true, status: 200 };
+    }
+    return { ok: true, status: 200, url: "https://x/cita-varios.html", text: async () => BASE("<p>Elija fecha</p>") };
+  };
+  for (let t = 1; t <= 6; t++) await revisar(env, { ahora: t * MIN });
+  const nums = textos.map((t) => Number(t.match(/ALERTA (\d+) de 10/)?.[1])).filter(Boolean);
+  assert.deepEqual(nums, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.match(textos[0], /\(\d\d:\d\d:\d\d\)/); // hora
+  assert.match(textos[0], /puede haber citas/);
+});
+
+test("flujo: si la página falla en plena ventana, las alertas siguen", async () => {
+  const { env } = entorno();
+  const out = [];
+  simular(BASE("<p>Elija fecha</p>"), out);
+  await revisar(env, { ahora: MIN });
+  assert.equal(out.length, 4);
+  simular("", out, { falla: true });
+  await revisar(env, { ahora: 2 * MIN });
+  assert.equal(out.length, 8);
 });
 
 test("flujo: fallo avisa solo al admin tras 3 corridas, recordatorio y recuperación", async () => {
@@ -147,7 +180,7 @@ test("diferencia() recorta lo común", () => {
   assert.deepEqual(diferencia("igual", "igual"), { antes: "", despues: "" });
 });
 
-test("flujo: cambio menor avisa una sola vez", async () => {
+test("flujo: un cambio abre UNA ventana de 10 alertas y no se repite", async () => {
   const { env } = entorno();
   const out = [];
   simular(BASE(SIN), out);
@@ -155,7 +188,26 @@ test("flujo: cambio menor avisa una sola vez", async () => {
   out.length = 0;
   simular(BASE(SIN + "<p>Aviso de feriado.</p>"), out);
   await revisar(env, { ahora: MIN });
-  assert.equal(out.length, 2);
+  assert.equal(out.length, 4); // alertas 1 y 2, a los dos
+  for (const t of [2, 3, 4, 5]) await revisar(env, { ahora: t * MIN });
+  assert.equal(out.length, 20);
+  for (const t of [6, 7, 8]) await revisar(env, { ahora: t * MIN });
+  assert.equal(out.length, 20); // terminó: la página nueva ya es la referencia
+});
+
+test("flujo: si la página cambia y vuelve, el segundo cambio reinicia la ventana", async () => {
+  const { env, kv } = entorno();
+  const out = [];
+  simular(BASE(SIN), out);
+  await revisar(env, { ahora: 0 });
+  out.length = 0;
+  simular(BASE(SIN + "<p>Aviso temporal.</p>"), out);
+  await revisar(env, { ahora: MIN });
+  assert.equal(JSON.parse(kv.get("estado")).ventana.inicio, MIN);
+  simular(BASE(SIN), out); // vuelve a lo de antes: es otro cambio
   await revisar(env, { ahora: 2 * MIN });
-  assert.equal(out.length, 2);
+  const v = JSON.parse(kv.get("estado")).ventana;
+  assert.equal(v.inicio, 2 * MIN); // ventana nueva
+  assert.equal(v.enviadas, 2); // numeración reiniciada: 1 y 2
+  assert.equal(out.length, 8); // 2 corridas x 2 alertas x 2 destinatarios
 });

@@ -11,6 +11,10 @@ const MARCADOR = "matricula";
 const REPETIR_CITAS_MS = 5 * 60 * 1000; // mientras haya citas, repetir el aviso cada 5 min
 const RECORDATORIO_FALLO_MS = 6 * 3600 * 1000;
 const FALLOS_PARA_AVISAR = 3; // corridas seguidas fallando antes de avisar (evita falsas alarmas)
+const VENTANA_TOTAL = 10; // al detectar citas o un cambio: 10 alertas, una cada 30 s (5 minutos)
+const ENTRE_AVISOS_MS = 30 * 1000;
+const VENTANA_MAX_MS = 15 * 60 * 1000; // si Telegram no responde, la ventana se descarta a los 15 min
+const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const VOID = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
 const CAMPOS = new Set(["form", "select", "input", "textarea", "iframe"]);
@@ -191,6 +195,30 @@ function semanaISO(ms) {
   return `${t.getUTCFullYear()}-W${String(sem).padStart(2, "0")}`;
 }
 
+// Abre (o reinicia) la ventana de alertas: "Alerta N de 10", una cada 30 s.
+// El cron corre cada minuto, así que cada corrida manda 2 alertas separadas por 30 s.
+function abrirVentana(estado, ahora, tipo, texto) {
+  estado.ventana = { inicio: ahora, tipo, enviadas: 0, mensaje: texto.replace(/^[^\p{L}\p{N}]+/u, "") };
+}
+
+async function emitirVentana(env, estado, chats, ahora, guardar) {
+  const v = estado.ventana;
+  if (!v) return;
+  if (ahora - v.inicio > VENTANA_MAX_MS) {
+    delete estado.ventana;
+    return;
+  }
+  for (let k = 0; k < 2 && v.enviadas < VENTANA_TOTAL; k++) {
+    if (k > 0) await esperar(ENTRE_AVISOS_MS);
+    const hora = new Date().toLocaleTimeString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", hour12: false });
+    const ok = await enviar(env, `🚨 ALERTA ${v.enviadas + 1} de ${VENTANA_TOTAL} (${hora})\n${v.mensaje}`, chats);
+    if (!ok) break; // se reintenta en la próxima corrida
+    v.enviadas++;
+    await guardar(); // por si la corrida se corta, que no se repita el número
+  }
+  if (v.enviadas >= VENTANA_TOTAL) delete estado.ventana;
+}
+
 export async function revisar(env, { forzar = false, ahora = Date.now() } = {}) {
   const chats = env.TELEGRAM_CHAT_IDS.split(",").map((s) => s.trim()).filter(Boolean);
   const admin = chats.slice(0, 1);
@@ -219,6 +247,7 @@ export async function revisar(env, { forzar = false, ahora = Date.now() } = {}) 
         if (await enviar(env, `⚠️ Sigue fallando la lectura de la página del consulado: ${e}`, admin)) estado.aviso_fallo = ahora;
       }
     }
+    await emitirVentana(env, estado, chats, ahora, guardar); // si había alertas en curso, que sigan
     await guardar();
     return "FALLO";
   }
@@ -237,11 +266,14 @@ export async function revisar(env, { forzar = false, ahora = Date.now() } = {}) 
   console.log(`Veredicto: ${veredicto} (cartel visible=${r.cartel_visible}, campos=${JSON.stringify(r.campos)})`);
 
   if (veredicto === "CITAS") {
-    if (estado.ultimo_citas == null || ahora - estado.ultimo_citas >= REPETIR_CITAS_MS) {
-      if (await enviar(env, aviso, chats)) {
-        estado.ultimo_citas = ahora;
-        registrar(estado, ahora, "CITAS", resumen(r));
-      }
+    if (estado.ultimo_citas == null) {
+      // primera detección: ventana de 10 alertas en 5 minutos
+      abrirVentana(estado, ahora, "CITAS", aviso);
+      estado.ultimo_citas = ahora;
+      registrar(estado, ahora, "CITAS", resumen(r));
+    } else if (!estado.ventana && ahora - estado.ultimo_citas >= REPETIR_CITAS_MS) {
+      // pasada la ventana, si siguen abiertas: un aviso cada 5 minutos
+      if (await enviar(env, aviso, chats)) estado.ultimo_citas = ahora;
     }
   } else {
     delete estado.ultimo_citas; // si vuelven a abrir, el primer aviso sale al instante
@@ -254,16 +286,15 @@ export async function revisar(env, { forzar = false, ahora = Date.now() } = {}) 
         detalle = "\nNo cambió el texto visible: cambiaron links, scripts, elementos ocultos o algo más abajo en la página.";
       }
       const msg = "👀 La página de citas del consulado cambió (puede no haber citas)." + detalle + "\nRevisenla: " + URL_CITAS;
-      if (await enviar(env, msg, chats)) {
-        registrar(estado, ahora, "CAMBIO", {
-          ...resumen(r),
-          huella_anterior: String(estado.baseline).slice(0, 12),
-          antes: d?.antes.slice(0, 300),
-          despues: d?.despues.slice(0, 300),
-        });
-        estado.baseline = r.huella;
-        estado.texto_base = r.texto;
-      }
+      abrirVentana(estado, ahora, "CAMBIO", msg);
+      registrar(estado, ahora, "CAMBIO", {
+        ...resumen(r),
+        huella_anterior: String(estado.baseline).slice(0, 12),
+        antes: d?.antes.slice(0, 300),
+        despues: d?.despues.slice(0, 300),
+      });
+      estado.baseline = r.huella;
+      estado.texto_base = r.texto;
     } else if (estado.baseline == null) {
       estado.baseline = r.huella; // primera corrida: queda como referencia
       estado.texto_base = r.texto;
@@ -278,6 +309,7 @@ export async function revisar(env, { forzar = false, ahora = Date.now() } = {}) 
       }
     }
   }
+  await emitirVentana(env, estado, chats, ahora, guardar);
   await guardar();
   return veredicto;
 }
