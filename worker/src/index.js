@@ -141,6 +141,15 @@ export function diferencia(antes, despues) {
 function registrar(estado, ahora, tipo, datos) {
   estado.historial = [...(estado.historial || []), { t: new Date(ahora).toISOString(), tipo, ...datos }].slice(-10);
 }
+// Copia completa de la página en el momento de un aviso (14 días), para revisarla después.
+// Se lee con: wrangler kv key list --prefix copia: --namespace-id <id> --remote
+async function guardarCopia(env, ahora, tipo, html) {
+  try {
+    await env.STATE.put(`copia:${new Date(ahora).toISOString()}:${tipo}`, html.slice(0, 100_000), { expirationTtl: 14 * 86400 });
+  } catch (e) {
+    console.log("No se pudo guardar la copia:", String(e));
+  }
+}
 const resumen = (r) => ({ cartel: r.cartel_visible, campos: r.campos, huella: r.huella.slice(0, 12), extracto: r.extracto });
 
 export function clasificar(r, baseline) {
@@ -229,9 +238,10 @@ export async function revisar(env, { forzar = false, ahora = Date.now(), estado:
   };
   const aviso = "🚨 Consulado de España: puede haber citas de alta de matrícula. Entrá ya: " + URL_CITAS;
 
-  let r;
+  let r, html;
   try {
-    r = await analizar(await descargar());
+    html = await descargar();
+    r = await analizar(html);
     if (!r.marcador) throw new Error("La página cargó pero ya no aparece 'matrícula': cambió o es un bloqueo");
   } catch (e) {
     console.log("ERROR leyendo la página:", String(e));
@@ -272,6 +282,7 @@ export async function revisar(env, { forzar = false, ahora = Date.now(), estado:
     if (estado.citas_desde == null) {
       estado.citas_desde = ahora;
       registrar(estado, ahora, "CITAS", resumen(r));
+      await guardarCopia(env, ahora, "CITAS", html);
     }
     const toca = n <= CITAS_SEGUIDAS || n % CITAS_CADA_N === 0;
     if (!toca) {
@@ -294,6 +305,7 @@ export async function revisar(env, { forzar = false, ahora = Date.now(), estado:
       }
       const msg = "👀 La página de citas del consulado cambió (puede no haber citas)." + detalle + "\nRevisenla: " + URL_CITAS;
       abrirVentana(estado, ahora, "CAMBIO", msg);
+      await guardarCopia(env, ahora, "CAMBIO", html);
       registrar(estado, ahora, "CAMBIO", {
         ...resumen(r),
         huella_anterior: String(estado.baseline).slice(0, 12),

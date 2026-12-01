@@ -226,6 +226,21 @@ test("fallo: avisa solo al admin tras 4 chequeos, recordatorio y recuperación",
   assert.match(out[2].texto, /volvió a leer/);
 });
 
+test("al disparar un aviso se guarda una copia completa de la página", async () => {
+  const { env, kv } = entorno();
+  const out = simular(BASE(SIN));
+  await revisar(env, { ahora: 0 });
+  simular(BASE(SIN + "<p>Aviso nuevo.</p>"), out);
+  await revisar(env, { ahora: MIN });
+  simular(BASE(ABIERTA), out);
+  await revisar(env, { ahora: 2 * MIN });
+  await revisar(env, { ahora: 2 * MIN + 30_000 }); // la segunda alerta no duplica la copia
+  const copias = [...kv.keys()].filter((k) => k.startsWith("copia:"));
+  assert.equal(copias.length, 2);
+  assert.ok(copias.some((k) => k.endsWith(":CAMBIO") && kv.get(k).includes("Aviso nuevo")));
+  assert.ok(copias.some((k) => k.endsWith(":CITAS") && kv.get(k).includes("Elija fecha")));
+});
+
 test("historial: cada aviso queda con hora y motivo", async () => {
   const { env, kv } = entorno();
   const out = simular(BASE(SIN));
