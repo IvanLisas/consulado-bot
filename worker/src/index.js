@@ -8,11 +8,13 @@ const URL_CITAS = "https://www.cgeonline.com.ar/tramites/citas/varios/cita-vario
 const RUTA_ESPERADA = "cita-varios.html";
 const NO_CITAS = "no hay citas disponibles";
 const MARCADOR = "matricula";
-const REPETIR_CITAS_MS = 5 * 60 * 1000; // mientras haya citas, repetir el aviso cada 5 min
+// El cron de Cloudflare corre cada 1 minuto; cada corrida hace 2 chequeos separados por 30 s.
+const ENTRE_CHEQUEOS_MS = 30 * 1000;
+const CITAS_SEGUIDAS = 60; // con citas abiertas: una alerta por chequeo (cada 30 s) las primeras 60 (30 min)...
+const CITAS_CADA_N = 10; // ...y después una cada 10 chequeos (5 min), para no spamear si quedan abiertas horas
 const RECORDATORIO_FALLO_MS = 6 * 3600 * 1000;
-const FALLOS_PARA_AVISAR = 3; // corridas seguidas fallando antes de avisar (evita falsas alarmas)
-const VENTANA_TOTAL = 10; // al detectar citas o un cambio: 10 alertas, una cada 30 s (5 minutos)
-const ENTRE_AVISOS_MS = 30 * 1000;
+const FALLOS_PARA_AVISAR = 4; // chequeos seguidos fallando (2 min) antes de avisar: evita falsas alarmas
+const VENTANA_TOTAL = 10; // ante un cambio de la página: 10 alertas, una por chequeo (5 minutos)
 const VENTANA_MAX_MS = 15 * 60 * 1000; // si Telegram no responde, la ventana se descarta a los 15 min
 const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -195,34 +197,32 @@ function semanaISO(ms) {
   return `${t.getUTCFullYear()}-W${String(sem).padStart(2, "0")}`;
 }
 
-// Abre (o reinicia) la ventana de alertas: "Alerta N de 10", una cada 30 s.
-// El cron corre cada minuto, así que cada corrida manda 2 alertas separadas por 30 s.
+const horaAR = () =>
+  new Date().toLocaleTimeString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", hour12: false });
+
+// Abre (o reinicia) la ventana de alertas por cambio de página: "ALERTA N de 10", una por chequeo.
 function abrirVentana(estado, ahora, tipo, texto) {
   estado.ventana = { inicio: ahora, tipo, enviadas: 0, mensaje: texto.replace(/^[^\p{L}\p{N}]+/u, "") };
 }
 
-async function emitirVentana(env, estado, chats, ahora, guardar) {
+async function emitirVentana(env, estado, chats, ahora) {
   const v = estado.ventana;
   if (!v) return;
   if (ahora - v.inicio > VENTANA_MAX_MS) {
     delete estado.ventana;
     return;
   }
-  for (let k = 0; k < 2 && v.enviadas < VENTANA_TOTAL; k++) {
-    if (k > 0) await esperar(ENTRE_AVISOS_MS);
-    const hora = new Date().toLocaleTimeString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", hour12: false });
-    const ok = await enviar(env, `🚨 ALERTA ${v.enviadas + 1} de ${VENTANA_TOTAL} (${hora})\n${v.mensaje}`, chats);
-    if (!ok) break; // se reintenta en la próxima corrida
-    v.enviadas++;
-    await guardar(); // por si la corrida se corta, que no se repita el número
-  }
+  const ok = await enviar(env, `🚨 ALERTA ${v.enviadas + 1} de ${VENTANA_TOTAL} (${horaAR()})\n${v.mensaje}`, chats);
+  if (!ok) return; // se reintenta en el próximo chequeo
+  v.enviadas++;
   if (v.enviadas >= VENTANA_TOTAL) delete estado.ventana;
 }
 
-export async function revisar(env, { forzar = false, ahora = Date.now() } = {}) {
+// Un chequeo. `estado` se puede pasar para compartirlo entre los 2 chequeos de una misma corrida.
+export async function revisar(env, { forzar = false, ahora = Date.now(), estado: estadoExt } = {}) {
   const chats = env.TELEGRAM_CHAT_IDS.split(",").map((s) => s.trim()).filter(Boolean);
   const admin = chats.slice(0, 1);
-  const estado = JSON.parse((await env.STATE.get("estado")) || "{}");
+  const estado = estadoExt ?? JSON.parse((await env.STATE.get("estado")) || "{}");
   const original = JSON.stringify(estado);
   const guardar = async () => {
     if (JSON.stringify(estado) !== original) await env.STATE.put("estado", JSON.stringify(estado));
@@ -247,7 +247,7 @@ export async function revisar(env, { forzar = false, ahora = Date.now() } = {}) 
         if (await enviar(env, `⚠️ Sigue fallando la lectura de la página del consulado: ${e}`, admin)) estado.aviso_fallo = ahora;
       }
     }
-    await emitirVentana(env, estado, chats, ahora, guardar); // si había alertas en curso, que sigan
+    await emitirVentana(env, estado, chats, ahora); // si había alertas en curso, que sigan
     await guardar();
     return "FALLO";
   }
@@ -266,17 +266,24 @@ export async function revisar(env, { forzar = false, ahora = Date.now() } = {}) 
   console.log(`Veredicto: ${veredicto} (cartel visible=${r.cartel_visible}, campos=${JSON.stringify(r.campos)})`);
 
   if (veredicto === "CITAS") {
-    if (estado.ultimo_citas == null) {
-      // primera detección: ventana de 10 alertas en 5 minutos
-      abrirVentana(estado, ahora, "CITAS", aviso);
-      estado.ultimo_citas = ahora;
+    // Mientras las citas sigan abiertas: una alerta por chequeo (cada 30 s), numeradas.
+    delete estado.ventana; // las alertas de citas tienen prioridad sobre las de "cambió"
+    const n = (estado.citas_n || 0) + 1;
+    if (estado.citas_desde == null) {
+      estado.citas_desde = ahora;
       registrar(estado, ahora, "CITAS", resumen(r));
-    } else if (!estado.ventana && ahora - estado.ultimo_citas >= REPETIR_CITAS_MS) {
-      // pasada la ventana, si siguen abiertas: un aviso cada 5 minutos
-      if (await enviar(env, aviso, chats)) estado.ultimo_citas = ahora;
+    }
+    const toca = n <= CITAS_SEGUIDAS || n % CITAS_CADA_N === 0;
+    if (!toca) {
+      estado.citas_n = n;
+    } else {
+      const desde = new Date(estado.citas_desde).toLocaleTimeString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", hour12: false });
+      const texto = `🚨 ALERTA ${n} (${horaAR()}) — Consulado de España: HAY CITAS de alta de matrícula, detectadas desde las ${desde}. Entrá ya: ${URL_CITAS}`;
+      if (await enviar(env, texto, chats)) estado.citas_n = n; // si falla, se reintenta en el próximo chequeo
     }
   } else {
-    delete estado.ultimo_citas; // si vuelven a abrir, el primer aviso sale al instante
+    delete estado.citas_n; // si las citas se cierran y vuelven a abrir, la numeración arranca de nuevo
+    delete estado.citas_desde;
     if (veredicto === "CAMBIO") {
       const d = estado.texto_base != null ? diferencia(estado.texto_base, r.texto) : null;
       let detalle = "";
@@ -309,14 +316,22 @@ export async function revisar(env, { forzar = false, ahora = Date.now() } = {}) 
       }
     }
   }
-  await emitirVentana(env, estado, chats, ahora, guardar);
+  await emitirVentana(env, estado, chats, ahora);
   await guardar();
   return veredicto;
 }
 
+// Una corrida del cron (cada 1 min) = 2 chequeos separados por 30 s, compartiendo el estado en memoria.
+export async function ciclo(env) {
+  const estado = JSON.parse((await env.STATE.get("estado")) || "{}");
+  await revisar(env, { estado });
+  await esperar(ENTRE_CHEQUEOS_MS);
+  await revisar(env, { estado, ahora: Date.now() });
+}
+
 export default {
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(revisar(env));
+    ctx.waitUntil(ciclo(env));
   },
   // /status y /test solo responden con ?key=ADMIN_KEY; sin clave, 404.
   async fetch(req, env) {
